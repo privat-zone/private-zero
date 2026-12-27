@@ -1,0 +1,84 @@
+name: PRIVATE ZERO site
+run-name: pz-${{ inputs.file_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        description: Private staging asset ID
+        required: true
+        type: string
+      file_sha:
+        description: SHA256 of the static site package
+        required: true
+        type: string
+concurrency:
+  group: private-zero-pages
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    outputs:
+      artifact: ${{ steps.pages.outputs.artifact_id }}
+    steps:
+      - name: Verify the private staging upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ inputs.asset }}
+          SHA: ${{ inputs.file_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSET" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{64}$ ]]
+          gh api "/repos/$GITHUB_REPOSITORY/releases/assets/$ASSET" -H 'Accept: application/octet-stream' > site.zip
+          echo "$SHA  site.zip" | sha256sum --check
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          import re,hashlib
+          with ZipFile("site.zip") as z:
+              if not 1<=len(z.infolist())<=50: raise ValueError("file count")
+              for f in z.infolist():
+                  if f.file_size>180000000 or not re.fullmatch(r"(?:[a-z0-9-]+\.(?:html|xml|png|jpg|txt)|updates/(?:current\.json|[0-9a-f]{64}\.apk))",f.filename):
+                      raise ValueError("unexpected file")
+                  path=Path("public")/f.filename
+                  path.parent.mkdir(parents=True,exist_ok=True)
+                  data=z.read(f)
+                  if path.suffix==".apk" and hashlib.sha256(data).hexdigest()!=path.stem: raise ValueError("digest")
+                  with path.open("xb") as fp:fp.write(data)
+          PY
+      - id: pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+          retention-days: 1
+  deploy:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+  retire-upload:
+    if: always() && needs.package.outputs.artifact != ''
+    needs: [package,deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Remove the temporary build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.package.outputs.artifact }}
+        run: |
+          [[ "$ARTIFACT" =~ ^[0-9]+$ ]] || exit 1
+          gh api -X DELETE "/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+
